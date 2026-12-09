@@ -1,0 +1,12 @@
+[target.x86_64-pc-windows-msvc]
+# Portable x86-64-v3 baseline (AVX2, BMI2, FMA, POPCNT/LZCNT/TZCNT) for all
+# Windows x86_64 builds: safe on Intel (Haswell/12th/13th/14th/Core Ultra) and
+# AMD (Zen 1..5). AVX-512 kernels in `safecopy.rs` are strictly runtime-dispatched
+# via `is_x86_feature_detected!("avx512f")`.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
