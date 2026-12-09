@@ -1,6 +1,6 @@
-# Dagorhir Zen 5 RTX-50 Series 60 FPS Experimental v0.1
+# Dagorhir Zen 5 RTX-50 Series Experimental v0.1
 
-An experimental Windows build focused on smooth 60 FPS gameplay and high 0.1% lows.
+An experimental Windows build focused on smooth 50+ FPS gameplay and high 0.1% lows.
 
 **No game files or assets are included.** Only use with legally purchased games. Not affiliated with any third party.
 
