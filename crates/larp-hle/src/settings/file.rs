@@ -223,7 +223,11 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (automatic), off, on. Restart to apply. LARP_KEEP_GRAPHICS_PIPELINES overrides this choice.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Basic logging beside the executable. Restart after changing this setting.\n\
+         ; Use 0 to disable or 1 to enable. On by default, one file up to 30 MiB.\n\
+         logging = default\n",
     );
     out
 }

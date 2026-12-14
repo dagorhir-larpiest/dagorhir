@@ -34,21 +34,21 @@
 //! that tile's contents": a chunk is mapped before the first build into it, and unmapped only
 //! with no user, so with no structure that lies in it.
 //!
-//! The queue operations ([`send`], from `Host::submit` beside the layer's other sends, ahead of
-//! the submission's lists and under the submission lock): every taken chunk is mapped, on the
-//! graphics queue, the send marked so that every compute submission from here on goes behind
-//! it; every chunk to be unmapped is mapped to NULL there, behind every compute flight in the
-//! air, and its piece goes back once the submission has finished (`crate::host::retire`). All
-//! of a buffer's mappings go to the one queue, so they run in the order they were decided. A
-//! span taken while a list is recorded has its chunks mapped at the start of the next
-//! submission, whichever it is, ahead of that submission's lists; the list is submitted then or
-//! later, behind the mapping in the graphics queue's order or by the compute queue's wait for
-//! the sends.
+//! The queue operations ([`send`], from `Host::submit` under the submission lock) run
+//! ahead of the submission's lists. Ray tracing mappings use the graphics queue. Geometry
+//! mappings use the copy queue, alongside writes to other chunks of the same reserved
+//! buffer. Jobs are submitted in order, and the graphics or compute queue waits on the
+//! published copy fence before executing lists that might use newly uploaded geometry.
 //!
-//! The copy queue writes the pieces' buffers ([`Class::Geometry`]). The graphics queue waits
-//! for earlier copies before changing a geometry buffer's mappings. The copy queue then
-//! waits for the graphics queue's tile fence before subsequent uploads, including uploads to
-//! other chunks of the same reserved buffer. A copy queued for a piece released since
+//! Before an unmap the graphics queue waits on earlier copies and compute flights. For
+//! geometry it then signals the tile fence, so the copy queue unmaps only after earlier
+//! readers are done. A retired chunk goes back once the submission has finished
+//! (`crate::host::retire`). An explicit `LARP_TILES_AFTER_COPIES=0` retains the old
+//! unordered graphics mapping path for geometry.
+//!
+//! A tile mapping can race a write anywhere in the same resource (D3D12 message 1047).
+//! Keeping both on COPY avoids that race for the pieces' buffers ([`Class::Geometry`]).
+//! A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
@@ -493,7 +493,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
-struct Op {
+pub(crate) struct Op {
     resource: ID3D12Resource,
     tile: u32,
     tiles: u32,
@@ -510,7 +510,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    let mut geometry_maps = false;
+    let mut geometry = Vec::new();
     let mut geometry_unmaps = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
@@ -524,9 +524,9 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry_maps |= e.class == Class::Geometry;
+            let dst = if e.class == Class::Geometry { &mut geometry } else { &mut maps };
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            dst.push(Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
@@ -547,7 +547,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             geometry_unmaps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            let dst = if e.class == Class::Geometry && tiles_after_copies() { &mut geometry } else { &mut unmaps };
+            dst.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -559,7 +560,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             geometry_unmaps |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                let dst = if e.class == Class::Geometry && tiles_after_copies() { &mut geometry } else { &mut unmaps };
+                dst.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -571,25 +573,25 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
-    if !unmaps.is_empty() {
+    // Before unmapping, join prior graphics and compute users on DIRECT.
+    // The tile fence carries that dependency to COPY for geometry.
+    if !unmaps.is_empty() || geometry_unmaps {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
+    let direct_maps = !geometry.is_empty() && !tiles_after_copies();
+    if direct_maps {
+        maps.append(&mut geometry);
+    }
     if !maps.is_empty() {
-        // The copy queue writes other chunks of the pieces' buffers while the
-        // graphics queue maps theirs: D3D12's debug layer calls a mapping of
-        // a resource with writes to it in the air on another queue a race
-        // (message 1047; a page fault followed on an RX 9070 XT). The
-        // graphics queue goes behind the copies sent so far first, as it
-        // does for unmappings; the copy queue waits only for mappings
-        // signalled before this, so neither waits for the other. From
-        // DropItLikeItsHot (`LARP_TILES_AFTER_COPIES`, `=0` leaves it out).
-        if geometry_maps && tiles_after_copies() {
-            host.tiles_behind_copies();
-        }
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry_maps || geometry_unmaps {
+    if geometry_unmaps || direct_maps {
         host.geometry_tiles_sent();
+    }
+    // Keep geometry mappings and uploads on one queue. update() orders
+    // each buffer's null mappings before its new mappings.
+    if !geometry.is_empty() {
+        host.map_geometry(geometry);
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -647,7 +649,7 @@ fn tile_spans(input: impl ExactSizeIterator<Item = TileSpan>) -> Vec<TileSpan> {
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+pub(crate) fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {

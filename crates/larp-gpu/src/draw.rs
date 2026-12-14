@@ -7996,6 +7996,16 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         drop(driver);
+        // On Blackwell, order the temporal resolve's UAV stores before
+        // later shaders can sample its packed history through typed views.
+        if p.stages.first().is_some_and(|stage| stage.shader.hash == "c89f7bd38af4f529")
+            && crate::host::host().is_some_and(|host| host.is_nvidia_blackwell())
+        {
+            list.record_barriers(&[crate::barriers::Global {
+                sync: [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32],
+                access: [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32],
+            }], &[]);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

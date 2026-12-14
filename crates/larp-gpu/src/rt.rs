@@ -170,7 +170,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -267,25 +266,15 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let bytes = u64::from(COUNTS_DWORDS) * 4;
     let pool = crate::hostmem::Pool::RayTracing;
-    #[cfg(feature = "diagnostics")]
-    let (counts, data) = {
+    let local = !cfg!(feature = "diagnostics") && std::env::var_os("LARP_RT_COUNTS_LOCAL").is_some_and(|v| v == "1");
+    let (counts, data) = if local {
+        tracing::info!("host ray tracing: device-local counters, GPU misses unavailable");
+        (host.uav_buffer(pool, bytes)?, std::ptr::null_mut())
+    } else {
         let (counts, data) = host.shared_buffer(pool, bytes)?;
         // SAFETY: the mapping of a buffer of that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
         (counts, data)
-    };
-    #[cfg(not(feature = "diagnostics"))]
-    let counts = {
-        let local = std::env::var_os("LARP_RT_COUNTS_LOCAL").is_some_and(|v| v == "1");
-        if local {
-            tracing::info!("host ray tracing: shader counters in device-local memory");
-            host.uav_buffer(pool, bytes)?
-        } else {
-            let (counts, data) = host.shared_buffer(pool, bytes)?;
-            // SAFETY: the mapping of a buffer of that many bytes.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            counts
-        }
     };
     crate::host::name(&counts, || "host ray tracing counts".into());
     let empty = make_empty(host, &device)?;
@@ -300,7 +289,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -765,10 +753,28 @@ static P: [[AtomicU64; 4]; larp_shader::emit::sites::PROGRAMS] =
 #[cfg(feature = "diagnostics")]
 static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 
+// Cumulative across reporting windows, including replacements outside the site table.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static NULL_TOP: AtomicU64 = AtomicU64::new(0);
+static MISSING_TOP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn report_missing() {
+    let dropped = DROPPED.load(Ordering::Relaxed);
+    if made().is_none() && dropped == 0 { return }
+    let misses = made().filter(|r| r.counts_data != 0).map(|r| {
+        // SAFETY: this persistently mapped counter is updated atomically on the GPU.
+        // Read once per second. An in-flight build can appear in the next report.
+        unsafe { (r.counts_data as *const u32).add(larp_shader::emit::sites::RT_COUNTS as usize).read_volatile() }
+    });
+    tracing::info!("ray tracing totals: masked BLAS {misses:?}, unresolved TLAS {}, null TLAS {}, dropped {dropped}",
+        MISSING_TOP.load(Ordering::Relaxed), NULL_TOP.load(Ordering::Relaxed));
+}
+
 /// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
 fn count(hash: &str, what: usize) {
+    if what == P_DROPPED { DROPPED.fetch_add(1, Ordering::Relaxed); }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
@@ -1199,11 +1205,6 @@ fn rt_before_build_barrier(has_pos_writes: bool, rehydrate_fresh: bool) -> crate
                 | if has_pos_writes { ACCESS_UNORDERED_ACCESS } else { 0 },
         ],
     }
-}
-
-fn rt_blas_to_tlas_barrier() -> crate::barriers::Global {
-    use crate::barriers::*;
-    Global { sync: [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS], access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ] }
 }
 
 fn rt_after_build_barrier(has_post: bool, wrote_pool: bool) -> crate::barriers::Global {
@@ -1898,6 +1899,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((dest, gpu));
     }
+    if title.unwrap_or(0) == 0 { &NULL_TOP } else { &MISSING_TOP }.fetch_add(1, Ordering::Relaxed);
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
@@ -2670,6 +2672,19 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Check oversized arrays before allocating work from their declared count.
+/// The fast snapshot limit is not a limit on the number of builds.
+fn valid_descriptions(descs: *const u8, count: u32, stride: usize) -> bool {
+    if count == 0 { return true }
+    let len = count as usize * stride;
+    if !descs.is_null() && (descs as usize).checked_add(len).is_some()
+        && (count <= 4096 || crate::mfg::range_is_readable(descs, len - 16)) {
+        return true;
+    }
+    Refusal::Unreadable.count();
+    false
+}
+
 /// Snapshot the title's immutable input array once per batched call. A
 /// short mapping or a failed read keeps the field-by-field path for the
 /// entire batch. No address or record is cached across calls. A record is
@@ -2760,7 +2775,8 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    if !valid_descriptions(descs, count, 80) { return }
+    let count = u64::from(count);
     let build_opt = rt_build_opt_enabled();
     let refit_guard = refit_sources_built_enabled();
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2924,9 +2940,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
-    let records = input_records::<6>(descs, u64::from(count.min(4096)));
+    if !valid_descriptions(descs, count, 48) { return }
+    let records = input_records::<6>(descs, u64::from(count));
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count))
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             records.as_ref().map(|rows| rows[i as usize][0]).or_else(|| read::<u64>(d))
@@ -3266,7 +3283,7 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+    for i in 0..u64::from(count) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap)) = decode {
@@ -3363,10 +3380,6 @@ type Seen = Source;
 #[cfg(not(feature = "diagnostics"))]
 type Seen = ();
 
-/// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
-/// list are not built).
-const MOST_GEOMETRIES: u32 = 1 << 16;
-
 /// The 24-byte D3D12 inputs at `at` (type, flags, count, layout, pointer) as the host takes
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
 /// title address of the instance or geometry descriptions. A layout other than an array is
@@ -3399,6 +3412,11 @@ fn header(at: u64) -> Result<Header, Refusal> {
 fn decode_header(kind: u32, flags: u32, count: u32, layout: u32, descs: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
+    }
+    let limit = if kind == 0 { D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE }
+        else { D3D12_RAYTRACING_MAX_GEOMETRIES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE };
+    if count > limit || descs.checked_add(u64::from(count) * if kind == 0 {64} else {56}).is_none() {
+        return Err(Refusal::Unreadable);
     }
     Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
 }
@@ -3669,7 +3687,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             let mut geometries = cell.borrow_mut();
             geometries.clear();
             if !h.top {
-                for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+                for i in 0..u64::from(h.count) {
                     geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
                 }
             }
@@ -4210,7 +4228,24 @@ impl DecodeMemo {
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(ready: &Ready, l: &HostList, jobs: Vec<Job>, rehydrate: bool) -> bool {
+    // The instance pass snapshots both addresses and lifetimes. Publish preceding BLAS
+    // and record their barrier before taking that snapshot, even in one batched call.
+    if jobs.windows(2).any(|pair| !pair[0].top && pair[1].top) {
+        let mut group = Vec::new();
+        let mut passes = false;
+        for job in jobs {
+            if job.top && group.last().is_some_and(|prior: &Job| !prior.top) {
+                passes |= record_group(ready, l, std::mem::take(&mut group), rehydrate);
+            }
+            group.push(job);
+        }
+        return record_group(ready, l, group, rehydrate) || passes;
+    }
+    record_group(ready, l, jobs, rehydrate)
+}
+
+fn record_group(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     l.before_gpu_work();
@@ -4782,8 +4817,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         });
         summary.text(format_args!("tlas={tlas} refits={refits} builds={builds} rehydrate={rehydrate}"));
     }
-    let mut built_blas = false;
-    let mut blas_to_tlas_synced = false;
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -4801,16 +4834,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     "layer: ray-tracing BLAS builds"
                 };
                 crate::cardzones::own(l, name);
-            }
-            if build_opt {
-                if desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
-                    if built_blas && !blas_to_tlas_synced {
-                        scoped_rt_barrier(l, rt_blas_to_tlas_barrier());
-                        blas_to_tlas_synced = true;
-                    }
-                } else {
-                    built_blas = true;
-                }
             }
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,

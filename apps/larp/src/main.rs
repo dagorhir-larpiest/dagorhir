@@ -272,18 +272,32 @@ fn main() -> Result<()> {
     let diag_alloc_count = diag_alloc::configure();
     larp_hle::on_pre_trim(mimalloc_opt::collect_force);
     agility::choose();
-    let _log = larp_core::logging::init();
+    #[cfg(windows)]
+    let Some(cli) = launch_options()? else { return Ok(()) };
+    #[cfg(not(windows))]
+    let cli = Cli::parse();
+
+    let settings = match &cli.command {
+        Command::Run { exe, .. } => run::settings_path(exe),
+        _ => None,
+    };
+    let basic = settings.as_deref().and_then(|path| larp_hle::settings::layer_value(path, "logging"));
+    let basic = matches!(&cli.command, Command::Run { .. }) && basic.as_deref() != Some("0");
+    let _log = larp_core::logging::init(basic);
     #[cfg(feature = "diagnostics")]
     mimalloc_report.log(Some(diag_alloc_count));
     #[cfg(not(feature = "diagnostics"))]
     mimalloc_report.log(None);
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    #[cfg(windows)]
-    let Some(cli) = launch_options()? else { return Ok(()) };
-    #[cfg(not(windows))]
-    let cli = Cli::parse();
+    let result = launch(cli, settings.as_deref());
+    if _log.basic && let Err(error) = &result {
+        tracing::error!("launch or run failed: {error:#}");
+    }
+    result
+}
 
+fn launch(cli: Cli, settings: Option<&std::path::Path>) -> Result<()> {
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -335,7 +349,7 @@ fn main() -> Result<()> {
             let host = execute.then(host_name::apply);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stream_budget, card_budget) = run::menu_choices(settings, stream_budget, card_budget);
             if let Some(host) = host {
                 arm_pgo_flush_watcher();
                 advisor::check();

@@ -4,7 +4,7 @@
 
 # Dagorhir
 
-A Windows build focused on smooth gameplay and high 0.1% lows.
+A Windows build focused on smooth gameplay and high 0.1% lows. Built and optimized for NVIDIA GPUs.
 
 **No game files or assets included.** Use only with games you own. Not affiliated with any third party.
 
@@ -38,6 +38,8 @@ The explosion test drops 32 vehicles, including eight aircraft, while firing and
 ## How to Install and Run
 
 Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
+
+Basic logging is on by default. Each launch replaces `dagorhir.log` beside the executable and limits it to 30 MiB. To turn it off, set `logging = 0` under `[layer]` in `%LOCALAPPDATA%\larp\data\7952987A\settings.ini` and restart.
 
 ## Upgrading
 

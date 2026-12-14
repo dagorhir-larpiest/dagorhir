@@ -452,7 +452,7 @@ fn is_readable_protect(protect: u32) -> bool {
     )
 }
 
-fn range_is_readable(start: *const u8, len: usize) -> bool {
+pub(crate) fn range_is_readable(start: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
     if len == 0 {

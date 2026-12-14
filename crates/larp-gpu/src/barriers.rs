@@ -721,7 +721,14 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // The enhanced barriers' rules: NONE goes with no access only, and ALL
     // stands alone. A title scope that breaks them is widened to ALL (as
     // larpcity/larp #2389): the driver is never handed an invalid pair.
-    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
+    // An alias can be released and reactivated by different lists in
+    // one ExecuteCommandLists. UNDEFINED still has NO_ACCESS, but NONE
+    // would promise no earlier or later use in the whole submission.
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && (layout == LAYOUT_UNDEFINED || access != ACCESS_NO_ACCESS)) {
+        SYNC_ALL
+    } else {
+        sync
+    };
     (layout, access, sync)
 }
 

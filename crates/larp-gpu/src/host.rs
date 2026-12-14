@@ -184,6 +184,7 @@ struct SendCom<T>(T);
 unsafe impl<T> Send for SendCom<T> {}
 
 enum CopySubmitPayload {
+    Geometry(SendCom<Vec<crate::sparse::Op>>),
     Closed(SendCom<Vec<Option<ID3D12CommandList>>>),
     Early(&'static Host, SendCom<EarlyCopies>),
     RecordedEarly(std::sync::mpsc::Receiver<RecordedEarly>),
@@ -387,7 +388,12 @@ fn async_copy_submitter() -> Option<&'static AsyncCopySubmitter> {
                         job.tiles_wait.as_ref().map_or(0, |(_, value)| *value)
                     );
                     let mut late = None;
+                    let mut mappings = Vec::new();
                     let (lists, early, scatter, fresh) = match job.payload {
+                        CopySubmitPayload::Geometry(SendCom(ops)) => {
+                            mappings = ops;
+                            (Vec::new(), None, None, None)
+                        }
                         CopySubmitPayload::Late(host, batch) => {
                             let _zone = larp_tracy::zone!("copy queue worker: record late uploads");
                             let mut lists = Vec::new();
@@ -439,6 +445,9 @@ fn async_copy_submitter() -> Option<&'static AsyncCopySubmitter> {
                                 }
                                 crate::pieces::copies_waited();
                             }
+                        }
+                        if !mappings.is_empty() {
+                            crate::sparse::update(&job.copy_queue.0, &mut mappings);
                         }
                         if !lists.is_empty() {
                             let _zone = larp_tracy::zone!("copy queue worker: execute lists", "lists={}", lists.len());
@@ -14342,13 +14351,19 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
-    /// The graphics queue goes behind every copy the copy queue was sent so
-    /// far, ahead of mappings of the pieces' buffers (`crate::sparse` `send`).
-    pub(crate) fn tiles_behind_copies(&self) {
-        self.behind_copies(crate::queues::GRAPHICS, true);
+    /// Geometry mappings share the uploads' queue and fence. Before an
+    /// unmap, DIRECT signals after any graphics and compute users.
+    pub(crate) fn map_geometry(&self, mut ops: Vec<crate::sparse::Op>) {
+        self.copies_behind_tiles();
+        if let Some(sub) = async_copy_submitter() {
+            self.queue_copy_job(sub, CopySubmitPayload::Geometry(SendCom(ops)), false, true);
+        } else {
+            crate::sparse::update(&self.copy_queue, &mut ops);
+            PIECES_COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// A send mapped or unmapped chunks of the pieces' buffers on the graphics queue
+    /// A send ordered geometry tile updates after graphics and compute work
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
@@ -19604,6 +19619,7 @@ impl Meter {
             // A single missing draw divided by a second of frames rounds
             // to zero in the human-readable line. Keep that line stable
             // for existing parsers and emit the counts from the same swaps.
+            crate::rt::report_missing();
             tracing::info!(
                 "renderer drops in window: {dropped_total} draws or dispatches, {indirect_total} indirect executions"
             );
