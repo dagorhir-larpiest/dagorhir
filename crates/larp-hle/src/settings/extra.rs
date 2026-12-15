@@ -3,7 +3,7 @@
 //! own file (read by `larp run` before the title starts, the environment
 //! and the command line going first), the mouse and camera lines of
 //! `controls.ini` (read by `crate::modules::gameinput`), and NVIDIA's
-//! shader heap (read at the start, set by `larp nv-profile` as
+//! shader heap (read at the start, set by `dagorhir nv-profile` as
 //! Administrator).
 
 use std::path::PathBuf;
@@ -159,7 +159,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 }
 
 /// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
+/// there (as `crate::modules::gameinput` looks), else one beside dagorhir.exe.
 fn controls_path() -> PathBuf {
     let mut places = Vec::new();
     if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
@@ -434,13 +434,14 @@ pub(super) fn restart() -> bool {
 
 // ------------------------------------------------------------ shader heap
 
-/// NVIDIA's shader heap for larp.exe as read at the start: none if it
+/// NVIDIA's shader heap for dagorhir.exe as read at the start: none if it
 /// could not be read (no NVIDIA driver), else the profile's size in MiB
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
 /// The shader heap as `larp run` read it at the start.
 pub fn shader_heap_is(read: Option<Option<u32>>) {
+    larp_gpu::pipeline::configure_shader_heap(read);
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
 
@@ -448,10 +449,10 @@ pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The sizes `larp nv-profile` sets.
+/// The sizes `dagorhir nv-profile` sets.
 pub(super) const HEAPS: [u32; 2] = [1024, 2048];
 
-/// The heap's size asked of `larp nv-profile` in this run, if any.
+/// The heap's size asked of `dagorhir nv-profile` in this run, if any.
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(super) fn asked() -> Option<u32> {
@@ -470,8 +471,8 @@ unsafe extern "system" {
     ) -> isize;
 }
 
-/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for larp.exe and the title's executable. True if it was started.
+/// Runs `dagorhir nv-profile --mb <mb>` as Administrator (Windows asks first)
+/// for dagorhir.exe and the title's executable. True if it was started.
 pub(super) fn set_heap(mb: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut params = format!("nv-profile --mb {mb}");

@@ -1,4 +1,4 @@
-//! `larp nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! `dagorhir nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
 //!
 //! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
 //! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 /// Our profile's name.
-pub const PROFILE: &str = "Larp (shader heap)";
+pub const PROFILE: &str = "Dagorhir (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 
@@ -89,7 +89,7 @@ pub fn bytes_of(mb: u32) -> u32 {
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("larp.exe")
+    let candidates = std::iter::once("dagorhir.exe")
         .chain(own)
         .chain(extra.iter().map(String::as_str));
     for name in candidates {
@@ -338,7 +338,7 @@ pub fn own_executable_key() -> Option<String> {
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
     let own = own_executable_key();
-    let keys = own.as_deref().into_iter().chain(exes.iter().map(String::as_str)).chain(std::iter::once("larp.exe"));
+    let keys = own.as_deref().into_iter().chain(exes.iter().map(String::as_str)).chain(std::iter::once("dagorhir.exe"));
     for exe in keys {
         if exe.contains('\0') || exe.encode_utf16().count() >= UNICODE_LEN {
             bail!("executable lookup key does not fit the driver string");
@@ -396,7 +396,7 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `dagorhir nv-profile --remove` takes it away."
     );
     Ok(())
 }

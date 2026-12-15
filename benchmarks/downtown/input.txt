@@ -1,25 +1,25 @@
-# start 265
-256.000000s stick r 0.5 0
-257.000000s stick r 0 0
-260.000000s stick r -0.5 0
-260.100000s stick r 0 0
-265.000000s stick r 0.4 0
-265.000000s trigger l 1
-265.340000s stick r 1 0
-265.450000s trigger r 1
-272.000000s stick r 0.93 0
-274.520000s stick r 0.865 0
-275.320000s stick r 0.93 0
-280.095000s stick r -1 0
-281.153000s stick r -1 -0.23
-281.330883s stick r -1 0
-284.916000s stick r -1 -0.23
-285.093883s stick r -1 0
-289.000000s stick r 1 0
-293.628000s stick r 1 -0.23
-293.805883s stick r 1 0
-297.354000s stick r 1 -0.23
-297.531883s stick r 1 0
-300.600000s trigger r 0
-301.000000s stick r 0 0
-301.000000s trigger l 0
+# armed 194.3
+185.300000s stick r 0.5 0
+186.300000s stick r 0 0
+189.300000s stick r -0.5 0
+189.400000s stick r 0 0
+194.300000s stick r 0.4 0
+194.300000s trigger l 1
+194.640000s stick r 1 0
+194.750000s trigger r 1
+201.300000s stick r 0.93 0
+203.820000s stick r 0.865 0
+204.620000s stick r 0.93 0
+209.395000s stick r -1 0
+210.453000s stick r -1 -0.23
+210.630883s stick r -1 0
+214.216000s stick r -1 -0.23
+214.393883s stick r -1 0
+218.300000s stick r 1 0
+222.928000s stick r 1 -0.23
+223.105883s stick r 1 0
+226.654000s stick r 1 -0.23
+226.831883s stick r 1 0
+229.900000s trigger r 0
+230.300000s stick r 0 0
+230.300000s trigger l 0

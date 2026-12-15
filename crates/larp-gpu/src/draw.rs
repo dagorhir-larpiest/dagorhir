@@ -1805,7 +1805,7 @@ fn table_view_prefetch_enabled() -> bool {
 
 fn list_memo_probe_once_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var_os("LARP_LIST_MEMO_PROBE_ONCE").is_some_and(|v| v == "1"))
+    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var_os("LARP_LIST_MEMO_PROBE_ONCE").is_none_or(|v| v == "1"))
 }
 
 fn reuse_fed_slots() -> bool {
@@ -10389,7 +10389,7 @@ impl State {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
         static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let batch = *BATCH.get_or_init(|| std::env::var_os("LARP_TABLE_WORD_BLOCKS").is_some_and(|v| v == "1"));
+        let batch = *BATCH.get_or_init(|| std::env::var_os("LARP_TABLE_WORD_BLOCKS").is_none_or(|v| v == "1"));
         let bytes = n.checked_mul(4)?.max(1).checked_next_multiple_of(16)?;
         if batch && let Some(place) = self.table_space.take(list.id(), heap_key, bytes) {
             return Some(place);

@@ -462,6 +462,10 @@ pub(crate) const fn prewarm_target_count_with_thrash(
     v2_opt: bool,
     thrash_opt: bool,
 ) -> usize {
+    // A spare GPU upload heap can remain unused for the entire session.
+    if matches!(kind, Kind::GpuUpload) && adapter_vram_bytes < (10 << 30) {
+        return 0;
+    }
     if v2_opt && thrash_opt {
         if adapter_vram_bytes >= HIGH_VRAM_ADAPTER_BYTES {
             match kind {
@@ -1626,11 +1630,38 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    place_buffer(device, kind, pool, size, state, flags, false)
+}
+
+/// Borrow a free range only when the first copy will overwrite the entire
+/// resource. The same Piece callback releases it after normal retirement.
+pub(crate) fn first_upload(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    if size != STEP || !(1..=16 << 30).contains(&ADAPTER_VRAM_BYTES.load(Ordering::Relaxed)) || !uav_pool_opt_enabled() {
+        return None;
+    }
+    place_buffer(device, Kind::Card, crate::hostmem::Pool::Copies, size,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true)
+}
+
+#[track_caller]
+fn place_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    existing_only: bool,
+) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > effective_most(alloc_stall_v2_opt_enabled()) {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = if existing_only {
+        take_from_pool_locked(&mut pool_lock(kind), len)?
+    } else {
+        take(device, kind, len)?
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),

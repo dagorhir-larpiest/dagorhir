@@ -12,16 +12,20 @@ A Windows build focused on smooth gameplay and high 0.1% lows. Built and optimiz
 
 **Series X · 4K DLSS Quality · Ray tracing on · Frame generation off**
 
-Ryzen 7 9800X3D + RTX 5090 · 60 FPS cap · One pass per test
+Ryzen 7 9800X3D + RTX 5090 at 400 W · 60 FPS cap
 
-| Test | Build | Average FPS | 0.1% low |
-| --- | --- | ---: | ---: |
-| Regular downtown | Dagorhir v0.3 Zen5 | 49.52 | **30.46** |
-| Regular downtown | VODKA v0.7.0 | 51.24 | **17.51** |
-| Downtown explosions | Dagorhir v0.3 Zen5 | 31.52 | **21.23** |
-| Downtown explosions | VODKA v0.7.0 | 27.45 | **16.06** |
+| Test | Build | Average FPS | 1% low | 0.1% low |
+| --- | --- | ---: | ---: | ---: |
+| Regular downtown | Dagorhir v0.4 Zen5 | 53.28 | 33.32 | 29.44 |
+| Regular downtown | VODKA v0.7.3 | 52.21 | 23.67 | 17.45 |
+| Regular downtown | larp-more-better v0.6.0 | 54.29 | 29.65 | 21.73 |
+| Downtown explosions | Dagorhir v0.4 Zen5 | 32.96 | 23.57 | 22.09 |
+| Downtown explosions | VODKA v0.7.3 | 28.89 | 15.78 | 13.65 |
+| Downtown explosions | larp-more-better v0.6.0 | 30.36 | 15.41 | 13.33 |
 
-The explosion test drops 32 vehicles, including eight aircraft, while firing and spinning the camera. Both builds used the same replay.
+The 36-second explosion test drops 32 vehicles, including eight planes, while firing and turning the camera. Dagorhir’s explosion results average two runs. Both larp-more-better results use warmed runs. Firing paused for about 4.6 seconds in its explosion test.
+
+The archived VODKA explosion run used the same action inputs with a 170-second warmup versus 194 seconds for the other builds. Vehicle collisions and camera movement can vary between runs.
 
 ## Which Build to Pick
 
@@ -37,13 +41,19 @@ The explosion test drops 32 vehicles, including eight aircraft, while firing and
 
 ## How to Install and Run
 
-Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
+Extract the ZIP and double-click **`dagorhir.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
 
 Basic logging is on by default. Each launch replaces `dagorhir.log` beside the executable and limits it to 30 MiB. To turn it off, set `logging = 0` under `[layer]` in `%LOCALAPPDATA%\larp\data\7952987A\settings.ini` and restart.
 
+## Saves
+
+Existing saves can stay where they are. To import saves, close Dagorhir and copy the entire numbered save folder into `%LOCALAPPDATA%\dagorhir\saves`. For portable saves, use `saves` beside **`dagorhir.exe`** instead.
+
+Dagorhir checks portable saves first, then the new folder, then `%LOCALAPPDATA%\larp\data\7952987A\saves`.
+
 ## Upgrading
 
-Close Dagorhir, extract the new ZIP into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
+Close Dagorhir, extract the new ZIP into the same folder and replace matching files. **Keep your saves, settings and caches.** Update old shortcuts to **`dagorhir.exe`**. Dagorhir rebuilds what it needs automatically.
 
 <details>
 <summary>Licenses and credits</summary>

@@ -294,10 +294,10 @@ fn archive_name(path: &[u16], name: &[u8]) -> bool {
         })
 }
 
-fn shader_archive_open_flags(path: Option<&[u16]>, access: u32, disposition: u32, flags: u32) -> u32 {
+fn shader_archive_open_flags(path: Option<&[u16]>, access: u32, share: u32, disposition: u32, flags: u32) -> u32 {
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
     };
 
     let Some(path) = path else { return flags };
@@ -307,10 +307,11 @@ fn shader_archive_open_flags(path: Option<&[u16]>, access: u32, disposition: u32
     if !archive_name(path, b"shaders.rpf") {
         return flags;
     }
-    static BUFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let buffered = *BUFFERED.get_or_init(|| {
-        std::env::var_os("LARP_SHADER_ARCHIVE_BUFFERED_READS").is_some_and(|value| value == "1")
-    });
+    // Use the system cache only for the synchronous, read-shared archive.
+    static BUFFERED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let buffered = BUFFERED.get_or_init(|| {
+        std::env::var_os("LARP_SHADER_ARCHIVE_BUFFERED_READS").map(|value| value == "1")
+    }).unwrap_or(share == FILE_SHARE_READ && flags == FILE_FLAG_NO_BUFFERING);
     let next = if buffered {
         (flags & !(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)) | FILE_FLAG_RANDOM_ACCESS
     } else {
@@ -364,7 +365,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    let flags = shader_archive_open_flags(p.1.as_deref(), access, disposition, flags);
+    let flags = shader_archive_open_flags(p.1.as_deref(), access, share, disposition, flags);
     let open = |path| host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         path, access, share, security, disposition, flags, template,
     );
@@ -385,7 +386,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            let flags = shader_archive_open_flags(Some(&p), access, disposition, flags);
+            let flags = shader_archive_open_flags(Some(&p), access, share, disposition, flags);
             let open = |path| host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path, access, share, security, disposition, flags, template,
             );

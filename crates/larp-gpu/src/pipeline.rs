@@ -861,6 +861,14 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub(crate) use make::{precompile, report_precompile};
 pub use make::configure_graphics_pipeline_residency;
+
+static SMALL_SHADER_HEAP: OnceLock<bool> = OnceLock::new();
+
+/// The startup profile query returns None without NVIDIA, Some(None)
+/// for the default heap, or the configured size in MiB.
+pub fn configure_shader_heap(heap: Option<Option<u32>>) {
+    let _ = SMALL_SHADER_HEAP.set(matches!(heap, Some(None | Some(0..=512))));
+}
 pub use make::on_post_prewarm;
 pub use make::on_pre_trim;
 

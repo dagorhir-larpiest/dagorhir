@@ -1,4 +1,4 @@
-param([string]$Game, [string]$Runtime, [string]$Data = "$env:LOCALAPPDATA\larp\data")
+param([string]$Game, [string]$Runtime, [string]$Data = $env:LARP_DATA_DIR)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 function Pick($label, $name) {
@@ -16,10 +16,30 @@ $pm = "$PSScriptRoot\PresentMon-2.6.1-x64.exe"
 $zip = "$PSScriptRoot\ViceHook-0.6.1-windows-x64.zip"
 Check $pm 809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a
 Check $zip cb56e6d23a53651a406c8c777b998da8b4ca7d3501dace068b5763c99a2cbc5c
-if (!$Runtime) { $Runtime = Split-Path (Pick 'Select Dagorhir' 'larp.exe') }
+if (!$Runtime) {
+    $file = Pick 'Select Dagorhir' 'dagorhir.exe;larp.exe'
+    $Runtime = Split-Path $file
+    $exe = Split-Path $file -Leaf
+} elseif (Test-Path -LiteralPath "$Runtime\dagorhir.exe") { $exe = 'dagorhir.exe' }
+else { $exe = 'larp.exe' }
+if ($exe -notin 'dagorhir.exe','larp.exe') { throw 'Select dagorhir.exe.' }
 if (!$Game) { $Game = Pick 'Select the game executable' 'game_scarlett_master.exe' }
-if (Get-Process larp -ErrorAction SilentlyContinue) { throw 'Close Dagorhir first.' }
-if (!(Test-Path -LiteralPath "$Data\7952987A\saves")) { throw 'A free-roam save is required.' }
+if (Get-Process dagorhir,larp -ErrorAction SilentlyContinue) { throw 'Close Dagorhir first.' }
+if ($Data) {
+    $saves = "$Data\7952987A\saves"
+} else {
+    $Data = "$env:LOCALAPPDATA\larp\data"
+    $saves = "$Data\7952987A\saves"
+    if ($exe -eq 'dagorhir.exe') {
+        $encoding = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $saves = & "$Runtime\$exe" save-dir
+            if ($LASTEXITCODE -or !$saves) { throw 'Cannot locate saves.' }
+        } finally { [Console]::OutputEncoding = $encoding }
+    }
+}
+if (!(Test-Path -LiteralPath "$saves\0009000000000001" -PathType Container)) { throw 'A free-roam save is required.' }
 if (Get-ChildItem "$env:LOCALAPPDATA\larp\mods\*" -Include *.asi,*.dll -ErrorAction SilentlyContinue) {
     throw 'A global mod would affect this run. Use a clean profile.'
 }
@@ -31,8 +51,13 @@ if ($out.Length -gt 190 -or $out -match '[^ -~]') { throw 'Use a short ASCII fol
 $bin = "$out\bin"
 New-Item -Type Directory -Path "$bin\mods","$out\data" | Out-Null
 Write-Host "Results in $out"
-Copy-Item -LiteralPath "$Data\7952987A" "$out\data" -Recurse
-foreach ($name in 'larp.exe','SDL3.dll','shader-replace') { Copy-Item -LiteralPath "$Runtime\$name" $bin -Recurse }
+$title = "$out\data\7952987A"
+New-Item -ItemType Directory -Path $title | Out-Null
+if (Test-Path -LiteralPath "$Data\7952987A") {
+    Get-ChildItem -LiteralPath "$Data\7952987A" | Where-Object Name -ne 'saves' | Copy-Item -Destination $title -Recurse
+}
+Copy-Item -LiteralPath $saves "$title\saves" -Recurse
+foreach ($name in $exe,'SDL3.dll','shader-replace') { Copy-Item -LiteralPath "$Runtime\$name" $bin -Recurse }
 Expand-Archive -LiteralPath $zip -DestinationPath "$out\hook"
 Copy-Item -LiteralPath "$out\hook\bin\ViceHook.dll" "$bin\mods"
 Push-Location -LiteralPath $out
@@ -46,25 +71,30 @@ $env:LARP_DATA_DIR = "$out\data"
 $env:LARP_GAME_DIR = Split-Path $Game
 if (Test-Path -LiteralPath "$Runtime\dlss") { $env:LARP_DLSS_PATH = "$Runtime\dlss" }
 $env:LARP_RESOLUTION = '3840x2160'
-$env:LARP_UPSCALER = 'dlss'
-$env:LARP_UPSCALER_SCALE = '0.6667'
-$env:LARP_DLSS_PRESET = 'K'
+if ("$env:VICTORY_UPSCALER".Trim() -eq '6') {
+    $env:LARP_UPSCALER = 'off'
+} else {
+    $env:LARP_UPSCALER = 'dlss'
+    $env:LARP_UPSCALER_SCALE = '0.6667'
+    $env:LARP_DLSS_PRESET = 'K'
+}
 $env:LARP_FRAME_RATE = '60'
 $env:LARP_DISPLAY_MODE = 'borderless'
 $env:LARP_SKIP_INTRO = '1'
 $env:LARP_MONKEY_SCRIPT = "$out\idle.csv"
 $env:LARP_MONKEY_WARMUP_FRAMES = '1000000'
+$env:LARP_INPUT_ANCHOR_QPC = 'wait'
 $env:LARP_INPUT_SCRIPT = "$PSScriptRoot\input.txt"
 $env:LARP_DOWNTOWN_STRESS = $out
 $env:RUST_LOG = 'info'
-$log = "$out\larp.log"
-$proc = Start-Process "$bin\larp.exe" -WorkingDirectory $Runtime -ArgumentList "run `"$Game`" --execute --console series-x" -RedirectStandardError $log -RedirectStandardOutput "$out\stdout.log" -PassThru
+$log = "$out\dagorhir.log"
+$proc = Start-Process "$bin\$exe" -WorkingDirectory $Runtime -ArgumentList "run `"$Game`" --execute --console series-x" -RedirectStandardError $log -RedirectStandardOutput "$out\stdout.log" -PassThru
 $setup = $false
 try {
     Write-Host 'Loading and warming up. Leave the game focused.'
     do {
         Start-Sleep -Milliseconds 400
-        if ($proc.HasExited) { throw 'Game exited before the test. Check larp.log.' }
+        if ($proc.HasExited) { throw 'Game exited before the test. Check dagorhir.log.' }
         $events = Get-Content "$out\events.csv" -ErrorAction SilentlyContinue
         if ($events -match ',fail,') { throw ($events -match ',fail,') }
         if (!$setup) {
@@ -85,8 +115,9 @@ try {
                 }
             }
         }
-        if (((Get-Date) - $proc.StartTime).TotalSeconds -gt 264) { throw 'Missed the warm-up deadline. Check your save and logs, then retry with warm caches.' }
+        if (((Get-Date) - $proc.StartTime).TotalSeconds -gt 1560) { throw 'Scene setup timed out. Check your save and logs.' }
     } until ($events -match ',ready,')
+    if (!(Select-String -LiteralPath $log -SimpleMatch 'input script: scene clock' -Quiet)) { throw 'This runtime does not support the scene clock.' }
     $monitor = Start-Process $pm -PassThru -ArgumentList "--process_id $($proc.Id) --session_name Downtown$($proc.Id) --no_track_display --no_track_gpu --output_file `"$out\pm.csv`" --timed 45 --terminate_after_timed --no_console_stats --qpc_time"
     Start-Sleep -Seconds 2
     if ($monitor.HasExited) { throw 'PresentMon failed to start. Check capture permissions.' }

@@ -201,6 +201,7 @@ pub fn with_recording_phase<R>(id: u32, work: impl FnOnce() -> R) -> R {
 pub(crate) enum Recorder {
     #[default]
     Shared,
+    Lighting,
     Surf,
     SceneEven,
     SceneOdd,
@@ -217,11 +218,21 @@ pub(crate) fn recording_reset() -> Option<(Option<&'static str>, usize, Recorder
     }
     let (id, n) = RECORDING_NEXT.get()?;
     RECORDING_NEXT.set(n.checked_add(1).map(|next| (id, next)));
+    // Begin long lighting lists before close. Keep using shared
+    // workers, with private producer batches and a final reference handoff.
+    if id == 1 && matches!(n, 6 | 11..) && !cfg!(feature = "diagnostics") {
+        return Some((SCOPE.get(), 128, Recorder::Lighting));
+    }
     if id == 1 && matches!(n, 5..=10 | 15) {
         return Some((SCOPE.get(), 0, Recorder::Shared));
     }
     if cfg!(feature = "diagnostics") {
         return None;
+    }
+    // Both phases feed lighting. Stream their long recordings in
+    // the same worker pool, keeping each decision through close.
+    if (id == 25 && n == 0) || (id == 81 && n <= 2) {
+        return Some((SCOPE.get(), 64, Recorder::Lighting));
     }
     // Eight or nine resets in the water phase. The last reset can
     // survive the phase. In both shapes 2 and 4..=6 close inside it.

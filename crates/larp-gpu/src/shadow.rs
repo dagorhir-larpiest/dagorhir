@@ -2661,7 +2661,7 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, reuse: bool, fill: &mut bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let mut slab = None;
@@ -2669,6 +2669,10 @@ impl Shadow {
             Some(s) => {
                 let buffer = s.resource().clone();
                 slab = Some(s);
+                (buffer, None)
+            }
+            None if reuse && let Some(buffer) = crate::heaps::first_upload(&host()?.device, size) => {
+                *fill = true;
                 (buffer, None)
             }
             None => {
@@ -5945,6 +5949,7 @@ fn lookup(address: u64, len: u64, end: u64, warm_owned_only: bool) -> Option<Arc
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
     let mut upload: Option<crate::staging::Made> = None;
+    let mut reuse = true;
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -6035,8 +6040,9 @@ fn lookup(address: u64, len: u64, end: u64, warm_owned_only: bool) -> Option<Arc
             }
         };
         // Made with no lock held.
+        let mut pad = false;
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, reuse, &mut pad)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false, reserve_only)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -6087,7 +6093,9 @@ fn lookup(address: u64, len: u64, end: u64, warm_owned_only: bool) -> Option<Arc
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let title_first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let fill = copy.card_slab_fill();
+            // Before publishing a recycled range, reserve an upload covering
+            // both the object and every byte of its zero-initialized tail.
+            let fill = if pad { Some(1 << 16) } else { copy.card_slab_fill() };
             let first = title_first || fill.is_some();
             let sends = if first && !no_memory {
                 match first_sends(fill.unwrap_or(copy.len), &mut upload) {
@@ -6098,6 +6106,11 @@ fn lookup(address: u64, len: u64, end: u64, warm_owned_only: bool) -> Option<Arc
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
+                            None if pad => {
+                                lost(copy);
+                                reuse = false;
+                                continue 'ask;
+                            }
                             None => no_memory = true,
                         }
                         continue;

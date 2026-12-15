@@ -154,16 +154,15 @@ bool waitFlag(const char* name){
 }
 bool alive(Entity e){return e.valid() && ENTITY::DOES_ENTITY_EXIST(e);}
 
-// Windows process age, matching gameinput/script.rs. The first line of
-// LARP_INPUT_SCRIPT carries the start age for both sides of the test.
-double targetAge() {
+// The input timeline and the action share one origin after scene setup.
+double warmupSeconds() {
     char path[1024]{};
     DWORD n=GetEnvironmentVariableA("LARP_INPUT_SCRIPT",path,sizeof path);
     if (!n || n>=sizeof path) return 0;
     FILE* f=_fsopen(path,"r",_SH_DENYNO);
     if (!f) return 0;
     double seconds=0;
-    int ok=fscanf(f,"# start %lf",&seconds);
+    int ok=fscanf(f,"# armed %lf",&seconds);
     fclose(f);
     return ok==1 ? seconds : 0;
 }
@@ -237,14 +236,17 @@ void run(){
         if(!alive(pool[i].v) || vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull,pool[i].v)!=fleet[pool[i].model].key){emit("fail","fleet mismatch %d",i);return;}
     }
     ENTITY::FREEZE_ENTITY_POSITION(p,TRUE);
-    const double age=processAge(), target=targetAge();
-    if(age<0 || target-age<6.5){
-        emit("fail","schedule missed age=%.4f target=%.4f",age,target); return;
+    const double lead=warmupSeconds();
+    if(lead!=194.3 || !ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(p)){
+        emit("fail","scene or input schedule"); return;
     }
-    const auto deadline=clockNow()+static_cast<long long>((target-age)*freq);
-    emit("armed","age=%.4f target=%.4f qpc=%lld",age,target,deadline);
-    // The existing controller starts a 45 s PresentMon recording at ready
-    // and sends go after 4 s. Leave room before and after the 36 s route.
+    const auto origin=clockNow();
+    const auto deadline=origin+std::llround(lead*freq);
+    char stamp[32];
+    snprintf(stamp,sizeof stamp,"%lld",origin);
+    if(!SetEnvironmentVariableA("LARP_INPUT_ANCHOR_QPC",stamp)){emit("fail","clock");return;}
+    emit("armed","age=%.4f lead=%.1f origin=%lld qpc=%lld",processAge(),lead,origin,deadline);
+    // The seven seconds for the recorder are included in the scene warmup.
     while((deadline-clockNow())/freq>7.0) WAIT(75);
     emit("ready","vehicles=%d",count);
     while(!flag("go")){
@@ -257,7 +259,7 @@ void run(){
     }
     const auto start=clockNow();
     if ((start-deadline)/freq>.100){emit("fail","late by %.4f",(start-deadline)/freq);return;}
-    emit("sync","age=%.6f target=%.6f delta_ms=%.3f",processAge(),target,(start-deadline)*1000./freq);
+    emit("sync","age=%.6f lead=%.6f delta_ms=%.3f",processAge(),(start-origin)/freq,(start-deadline)*1000./freq);
     emit("start","vehicles=%d",count);
     int next=0,tick=0,shots=0,hits=0,exploded=0,seen=0;
     double last=-1.0;

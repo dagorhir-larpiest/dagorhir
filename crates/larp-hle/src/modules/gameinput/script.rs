@@ -170,7 +170,7 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
-    started: Instant,
+    started: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -196,7 +196,15 @@ impl Scripted {
         if self.pending.is_empty() {
             return;
         }
-        let elapsed = now.saturating_duration_since(self.started);
+        let started = match self.started {
+            Some(started) => started,
+            None => {
+                let Some(origin) = script_anchor() else { return };
+                self.started = Some(origin);
+                origin
+            }
+        };
+        let elapsed = now.saturating_duration_since(started);
         let frame = larp_gpu::frame::current();
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
@@ -257,6 +265,25 @@ impl Source for Scripted {
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }
+}
+
+/// A "# armed " script waits for the controller to publish its exact QPC
+/// origin. Poll latency does not shift the input schedule.
+fn script_anchor() -> Option<Instant> {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+    let origin = std::env::var("LARP_INPUT_ANCHOR_QPC").ok()?.parse::<i64>().ok()?;
+    let (mut ticks, mut hz) = (0, 0);
+    // SAFETY: both pointers refer to writable counters.
+    if unsafe { QueryPerformanceFrequency(&mut hz) == 0 || QueryPerformanceCounter(&mut ticks) == 0 }
+        || hz <= 0 || origin <= 0 || origin > ticks
+    {
+        return None;
+    }
+    let elapsed = Duration::from_secs_f64((ticks - origin) as f64 / hz as f64);
+    let start = Instant::now().checked_sub(elapsed)?;
+    tracing::info!(origin, hz, "input script: scene clock");
+    Some(start)
 }
 
 /// When the process was created; the script's seconds count from it.
@@ -325,7 +352,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             );
             Box::new(Scripted {
                 host,
-                started,
+                started: (!(text.starts_with("# armed ") && std::env::var_os("LARP_INPUT_ANCHOR_QPC").is_some())).then_some(started),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),

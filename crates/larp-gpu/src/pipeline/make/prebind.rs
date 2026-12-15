@@ -20,6 +20,10 @@ pub(super) fn run() {
         launch_late_probe();
     }
     let mode = match std::env::var("LARP_PREBIND_PIPELINES").as_deref() {
+        // Full precompilation has already finished. Forcing every PSO
+        // into the default NVIDIA heap here can remove the device before
+        // gameplay. Limit only this private list to the slow mesh binds.
+        _ if super::precompile() && super::super::SMALL_SHADER_HEAP.get() == Some(&true) => 1,
         _ if super::precompile() => 3,
         Ok("1") => 1, // selected mesh pixel programs
         Ok("2") => 2, // all resident mesh pipelines

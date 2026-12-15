@@ -2,7 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Folder)
 $ErrorActionPreference = 'Stop'
 $events = Import-Csv -LiteralPath "$Folder\events.csv"
 function Events($name) { $events | Where-Object event -eq $name }
-foreach ($name in 'boot','sync','start','end') {
+foreach ($name in 'boot','armed','sync','start','end') {
     if (@(Events $name).Count -ne 1) { throw "Missing or duplicate $name event" }
 }
 if ((Events 'fail') -or (Events 'boot').detail -notmatch '^hz=(\d+) build=1794606036 hook=1537$') {
@@ -11,6 +11,11 @@ if ((Events 'fail') -or (Events 'boot').detail -notmatch '^hz=(\d+) build=179460
 $hz = [long]$Matches[1]
 $start = [long](Events 'start').qpc
 $end = [long](Events 'end').qpc
+if ((Events 'armed').detail -notmatch 'origin=(\d+) qpc=(\d+)') { throw 'Missing scene clock.' }
+$origin = [long]$Matches[1]
+$target = [long]$Matches[2]
+if ([math]::Abs(($target - $origin) / $hz - 194.3) -gt 0.000001 -or
+    $start -lt $target -or ($start - $target) / $hz -gt 0.101) { throw 'Scene warmup mismatch.' }
 $duration = ($end - $start) / $hz
 $action = $events | Where-Object { [long]$_.qpc -ge $start -and [long]$_.qpc -le $end }
 $drops = @($action | Where-Object event -eq 'drop')
@@ -22,7 +27,7 @@ if ($duration -lt 36 -or $duration -gt 36.2 -or @(Events 'spawn').Count -ne 32 -
 
 $frames = Import-Csv -LiteralPath "$Folder\pm.csv"
 if (!$frames -or @($frames | Group-Object Application,ProcessID,SwapChainAddress).Count -ne 1 -or
-    $frames[0].Application -notin 'larp.exe','vodka.exe' -or !$frames[0].SwapChainAddress) {
+    $frames[0].Application -notin 'dagorhir.exe','larp.exe','vodka.exe' -or !$frames[0].SwapChainAddress) {
     throw 'Expected frames from one game process and one swap chain.'
 }
 $first = $null

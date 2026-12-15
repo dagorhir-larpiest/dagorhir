@@ -214,8 +214,18 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// Explicit console temporal upscaling. Other wrapper values leave the usual choices alone.
+pub fn title_taau() -> bool {
+    std::env::var("VICTORY_UPSCALER").is_ok_and(|s| s.trim() == "6")
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    // Keep the title's normal 1:1 scale multiplier and TAA setting for this launch.
+    // The mode itself sets the input size. Leave the saved choices untouched.
+    if matches!(s.key, "taa" | "scaling_mode") && title_taau() {
+        return Some(if s.key == "taa" { ("2".into(), 2.0) } else { ("1/1".into(), 0.0) });
+    }
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
@@ -598,7 +608,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or("VICTORY_UPSCALER")))
         })
         .collect();
     println!(
@@ -626,7 +636,7 @@ pub fn load(path: PathBuf) {
             larp_gpu::set_present_size(width, height);
         }
         let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or("VICTORY_UPSCALER")),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };

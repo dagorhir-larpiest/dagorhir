@@ -4,7 +4,7 @@
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
+//! build tree: the executable is `target\<target>\<profile>\dagorhir.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
 //! A standalone executable carries the same files for use when the folder
 //! is missing or empty. An unreadable explicit path is still an error.

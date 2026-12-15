@@ -92,6 +92,14 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// Fixed, non-reclaimable pool minima should respect an explicit card limit.
+pub(crate) fn reserve_capacity(physical: u64) -> u64 {
+    match ASKED.load(Relaxed) {
+        0 => physical,
+        budget => budget.min(physical),
+    }
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.

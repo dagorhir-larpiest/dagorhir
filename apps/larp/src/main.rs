@@ -1,4 +1,4 @@
-//! `larp`: Windows launcher and command-line front end.
+//! `dagorhir`: Windows launcher and command-line front end.
 
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
@@ -25,6 +25,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod saves;
 mod shader;
 mod subrender;
 mod translate;
@@ -40,7 +41,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "dagorhir",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -147,6 +148,8 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Print the active save folder without opening the profile.
+    SaveDir,
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -157,10 +160,10 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        /// Remove the "Dagorhir (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executable names to include alongside `dagorhir.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -215,7 +218,7 @@ fn launch_options() -> Result<Option<Cli>> {
         return Ok(Some(Cli::parse()));
     }
     let launch = |exe: OsString| {
-        Cli::parse_from(["larp".into(), "run".into(), exe, "--execute".into()])
+        Cli::parse_from(["dagorhir".into(), "run".into(), exe, "--execute".into()])
     };
     let cfg = larp_core::Config::load()?;
     if let Some(exe) = std::fs::read_to_string(cfg.data_dir.join("last-game.txt"))
@@ -253,12 +256,15 @@ fn main() -> Result<()> {
     // without modifying `larp-shader` source bytes.
     // SAFETY: Called strictly single-threaded at the start of `main()`.
     unsafe {
+        if larp_hle::settings::title_taau() {
+            std::env::set_var("LARP_UPSCALER", "off");
+        }
         std::env::set_var("LARP_F16_NATIVE", "1");
         std::env::set_var("LARP_INTERP_HIGH_HALF", "1");
         std::env::set_var("LARP_MESH_EXACT", "1");
         // Program-specific lowerings participate in each shader's cache key.
         for key in ["LARP_SHADER_MESH_SAMPLE_ONCE", "LARP_SHADER_MATRIX_ROWS", "LARP_SHADER_TABLE_BOUNDS",
-                    "LARP_SHADER_MESH_RECORDS_WIDE", "LARP_SHADER_MESH_NORM", "LARP_SHADER_MATERIAL_GROUPS",
+                    "LARP_SHADER_MESH_RECORDS_WIDE", "LARP_SHADER_MESH_NORM", "LARP_SHADER_MESH_EXPORT", "LARP_SHADER_MATERIAL_GROUPS",
                     "LARP_SHADER_PIXEL_MASKS", "LARP_SHADER_LEAF_ZERO"] {
             if std::env::var_os(key).is_none() {
                 std::env::set_var(key, "1");
@@ -342,7 +348,7 @@ fn launch(cli: Cli, settings: Option<&std::path::Path>) -> Result<()> {
         } => {
             // First thing on the execute path, before anything that can load a
             // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
+            // pulls in a `winmm.dll` proxy beside dagorhir.exe as its own
             // dependency. A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
@@ -367,6 +373,11 @@ fn launch(cli: Cli, settings: Option<&std::path::Path>) -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::SaveDir => {
+            let cfg = larp_core::Config::load()?;
+            println!("{}", saves::directory(&cfg.data_dir, saves::TITLE)?.display());
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -388,7 +399,7 @@ fn launch(cli: Cli, settings: Option<&std::path::Path>) -> Result<()> {
 /// When built for Stage 1 PGO instrumentation (`-C profile-generate=... --cfg larp_pgo_gen`)
 /// and launched with `LARP_PGO_FLUSH_TRIGGER=<path>`, watches for `<path>` to appear,
 /// flushes LLVM's `.profraw` counters via `__llvm_profile_write_file()`, and writes
-/// `<path>.done`. Needed because `larp` ends via `TerminateProcess`, which bypasses
+/// `<path>.done`. Needed because `dagorhir` ends via `TerminateProcess`, which bypasses
 /// CRT `atexit` PGO flushing.
 #[cfg(larp_pgo_gen)]
 fn arm_pgo_flush_watcher() {

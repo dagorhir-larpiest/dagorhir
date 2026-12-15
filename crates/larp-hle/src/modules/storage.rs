@@ -275,6 +275,7 @@ mod tests {
         runtime::set_title(runtime::Title {
             id: 1,
             store_id: String::new(),
+            saves: Default::default(),
             storage: dir.clone(),
             storage_bytes: 1000,
         });
@@ -285,6 +286,7 @@ mod tests {
         runtime::set_title(runtime::Title {
             id: 1,
             store_id: String::new(),
+            saves: Default::default(),
             storage: dir,
             storage_bytes: 2048,
         });

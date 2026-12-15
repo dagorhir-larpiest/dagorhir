@@ -245,6 +245,7 @@ type Callback = Box<dyn FnOnce(This, &crate::host::HostList, &mut crate::draw::S
 /// the other API operations still carry their existing callbacks.
 enum Step {
     Callback(Callback, u32),
+    Pipeline(This),
     Table { compute: bool, slot: u32, handle: u64, layout: Option<u64> },
     View { compute: bool, slot: u32, address: u64, size: u64 },
     Constants { compute: bool, slot: u32, offset: u32, count: u8, words: [u32; 8] },
@@ -259,6 +260,7 @@ impl Step {
     fn label(&self) -> (&'static str, u32) {
         match self {
             Self::Callback(_, line) => ("callback", *line),
+            Self::Pipeline(_) => ("pipeline", 0),
             Self::Table { .. } => ("table", 0),
             Self::View { .. } => ("view", 0),
             Self::Constants { .. } => ("constants", 0),
@@ -270,6 +272,7 @@ impl Step {
         }
     }
 
+    #[inline(always)]
     fn run(self, this: This, host: &crate::host::HostList, state: &mut crate::draw::State) {
         if let Self::Callback(callback, _) = self {
             callback(this, host, state);
@@ -277,6 +280,7 @@ impl Step {
         }
         state.mark_used();
         match self {
+            Self::Pipeline(pipeline) => state.set_pipeline(pipeline),
             Self::Table { compute, slot, handle, layout } => state.set_table_noted(compute, slot, handle, layout),
             Self::View { compute, slot, address, size } => state.set_view(compute, slot, address, size),
             Self::Constants { compute, slot, offset, count, words } => {
@@ -324,6 +328,7 @@ fn immediate_state(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     }
 }
 
+#[inline(always)]
 fn record_packed(this: This, step: Step) {
     if this.is_null() {
         return;
@@ -474,7 +479,7 @@ static RAN_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 fn draft_size(recorder: crate::cardzones::Recorder, chunk: usize) -> usize {
     use crate::cardzones::Recorder;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if matches!(recorder, Recorder::Phase67 | Recorder::Phase69 | Recorder::Depth)
+    if matches!(recorder, Recorder::Phase67 | Recorder::Phase69 | Recorder::Depth | Recorder::Lighting)
         && *ON.get_or_init(|| std::env::var_os("LARP_LIST_PRODUCER_BATCH").is_none_or(|v| v == "1"))
     {
         chunk
@@ -574,7 +579,7 @@ fn recorder_queue(recorder: crate::cardzones::Recorder) -> (&'static Pending, &'
     use crate::cardzones::Recorder;
     static QUEUES: std::sync::OnceLock<[PrivateQueue; 6]> = std::sync::OnceLock::new();
     let lane = match recorder {
-        Recorder::Shared => None,
+        Recorder::Shared | Recorder::Lighting => None,
         Recorder::Phase67 => Some((0, "larp-phase67", "larp: phase 67")),
         Recorder::Phase69 => Some((1, "larp-phase69", "larp: phase 69")),
         Recorder::SceneEven => Some((2, "larp-scene0", "larp: scene 0")),
@@ -2991,7 +2996,7 @@ extern "system" fn clear_rtv(
     let rects: Option<&[windows::Win32::Foundation::RECT]> = (count > 0 && !rects.is_null()).then(|| {
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
-    if worker_batches(this) && let Some(record) = crate::descriptor::rtv_record(handle) {
+    if (lighting_clear(this) || worker_batches(this)) && let Some(record) = crate::descriptor::rtv_record(handle) {
         // SAFETY: the title supplies the color and count rectangles for
         // the duration of the call. The next title write can reuse all three.
         let color = unsafe { color.as_ref() }.copied();
@@ -3085,8 +3090,8 @@ extern "system" fn clear_dsv(
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
     static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if worker_commands(this)
-        && *DEFER.get_or_init(|| std::env::var_os("LARP_WORKER_DSV_CLEARS").is_some_and(|v| v == "1"))
+    if (lighting_clear(this) || (worker_commands(this)
+        && *DEFER.get_or_init(|| std::env::var_os("LARP_WORKER_DSV_CLEARS").is_some_and(|v| v == "1"))))
         && let Some(record) = crate::descriptor::dsv_record(handle)
     {
         // Take the view and rectangles at the title call. A reused DSV
@@ -3341,7 +3346,11 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     hold(this, pipeline);
-    record(this, move |_, _, state| state.set_pipeline(pipeline));
+    if on_worker(this) && packed_steps() {
+        record_packed(this, Step::Pipeline(pipeline));
+    } else {
+        record(this, move |_, _, state| state.set_pipeline(pipeline));
+    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -4052,6 +4061,12 @@ fn worker_commands(this: This) -> bool {
         // SAFETY: on_worker checked a live title list.
         && unsafe { (*this.cast::<List>()).host.is_some() }
         && *ON.get_or_init(|| std::env::var_os("LARP_LIGHTING_COMMANDS").is_none_or(|v| v == "1"))
+}
+
+#[inline]
+fn lighting_clear(this: This) -> bool {
+    // SAFETY: worker_commands verified a live, exclusively recorded list.
+    worker_commands(this) && unsafe { (*this.cast::<List>()).recorder == crate::cardzones::Recorder::Lighting }
 }
 
 #[inline]

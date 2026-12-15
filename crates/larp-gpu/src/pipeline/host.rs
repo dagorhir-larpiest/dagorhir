@@ -241,7 +241,26 @@ impl GraphicsState {
         true
     }
 
-    pub(super) fn dual_source_blend(&mut self) {
+    pub(super) fn copy_mesh(&self) -> Option<Box<Self>> {
+        // A mesh pass has no input layout. Never copy a semantic-name pointer.
+        if !self.inputs.is_empty() || !self.names.is_empty() {
+            return None;
+        }
+        Some(Box::new(Self {
+            blend: self.blend, sample_mask: self.sample_mask, rasterizer: self.rasterizer,
+            depth: self.depth, depth_bounds: self.depth_bounds, inputs: Vec::new(), names: Vec::new(),
+            strip_cut: self.strip_cut, topology: self.topology, targets: self.targets,
+            depth_format: self.depth_format, samples: self.samples,
+        }))
+    }
+
+    pub(super) fn dual_source_mesh(&self) -> Option<Box<Self>> {
+        let mut target = self.copy_mesh()?;
+        target.dual_source_blend();
+        Some(target)
+    }
+
+    fn dual_source_blend(&mut self) {
         self.blend.IndependentBlendEnable = true.into();
         let [first, rest @ ..] = &mut self.blend.RenderTarget;
         first.SrcBlend = D3D12_BLEND_ONE;

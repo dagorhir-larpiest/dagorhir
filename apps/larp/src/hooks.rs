@@ -2373,14 +2373,20 @@ fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
 /// When no PC upscaler answers (or the settings chose the title's own),
 /// a native Series S FidelityFX pick (7) falls back to the title's own
 /// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
-extern "system" fn upscaler_mode_picked() -> u32 {
+extern "system" fn upscaler_mode_picked<const TAAU: bool>() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
     let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
+    let answered = if TAAU {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(picked, "VICTORY_UPSCALER=6: using title TAAU (mode 6)"));
+        6
+    } else {
+        map_upscaler_mode(picked, caps, larp_hle::dlss::answers())
+    };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2529,7 +2535,11 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMod
     }
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
+    let entry = if larp_hle::settings::title_taau() {
+        upscaler_mode_picked::<true> as *const () as usize
+    } else {
+        upscaler_mode_picked::<false> as *const () as usize
+    };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
@@ -2570,7 +2580,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
         }
     }
     let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
+    let entry = upscaler_mode_picked::<false> as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {

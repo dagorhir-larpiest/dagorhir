@@ -202,9 +202,6 @@ type EarlyRecordJob = (&'static Host, SendCom<EarlyCopies>, std::sync::mpsc::Syn
 fn early_recorder() -> Option<&'static std::sync::mpsc::SyncSender<EarlyRecordJob>> {
     static RECORDER: OnceLock<Option<std::sync::mpsc::SyncSender<EarlyRecordJob>>> = OnceLock::new();
     RECORDER.get_or_init(|| {
-        if !std::env::var_os("LARP_COPY_RECORD_PIPELINE").is_some_and(|v| v == "1") {
-            return None;
-        }
         // At most one waiting batch. Fall back to the original submitter
         // when busy, without blocking the thread publishing the fences.
         let (work, jobs) = std::sync::mpsc::sync_channel::<EarlyRecordJob>(1);
@@ -226,15 +223,27 @@ fn early_recorder() -> Option<&'static std::sync::mpsc::SyncSender<EarlyRecordJo
     }).as_ref()
 }
 
-fn early_payload(host: &'static Host, early: EarlyCopies, count: usize, pending: bool) -> CopySubmitPayload {
+// Only prepare in parallel while the submitter has work to finish. A
+// stale load can cost a handoff but cannot alter which FIFO slot owns it.
+fn overlap_early_recording(sub: &AsyncCopySubmitter) -> bool {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var_os("LARP_COPY_RECORD_PIPELINE").map(|v| v == "1"))
+        .unwrap_or_else(|| sub.in_flight.load(Ordering::Acquire))
+}
+
+fn early_payload(host: &'static Host, early: EarlyCopies, count: usize, sub: &AsyncCopySubmitter) -> CopySubmitPayload {
     // The scatter worker requires serialized recording and submission.
-    if pending && count >= 1024 && heap_scatter::get().is_none()
+    if sub.allow_pending_early && count >= 1024 && overlap_early_recording(sub) && heap_scatter::get().is_none()
         && let Some(recorder) = early_recorder()
     {
         use std::sync::mpsc::TrySendError::{Disconnected, Full};
         let (ready, recorded) = std::sync::mpsc::sync_channel(1);
         return match recorder.try_send((host, SendCom(early), ready)) {
-            Ok(()) => CopySubmitPayload::RecordedEarly(recorded),
+            Ok(()) => {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(count, "copy queue: preparing uploads ahead of FIFO execution"));
+                CopySubmitPayload::RecordedEarly(recorded)
+            }
             Err(Full((host, early, _)) | Disconnected((host, early, _))) => {
                 CopySubmitPayload::Early(host, early)
             }
@@ -355,7 +364,7 @@ fn async_copy_submitter() -> Option<&'static AsyncCopySubmitter> {
                     let result = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority)) };
                     tracing::info!(priority, applied = result.is_ok(), "copy queue: worker priority");
                 }
-                if std::env::var_os("LARP_COPY_SUBMIT_MMCSS").is_some_and(|value| value == "1") {
+                if std::env::var_os("LARP_COPY_SUBMIT_MMCSS").is_none_or(|value| value == "1") {
                     games_mmcss("larp-copy-submit");
                 }
                 loop {
@@ -2385,7 +2394,7 @@ fn idle_heap_attempt(host: &'static Host, sub: &AsyncCopySubmitter) -> &'static 
     // the same submission lands. Publish the signal before unlocking, so
     // even a submission with no new uploads will wait in behind_copies.
     let early = EarlyCopies { number, heap: Some((queued, buffer)), pieces: Vec::new() };
-    let payload = early_payload(host, early, count, true);
+    let payload = early_payload(host, early, count, sub);
     host.queue_copy_job(sub, payload, true, false);
     "sent"
 }
@@ -2733,17 +2742,48 @@ fn copy_runs_core_with_order(
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
         items.reserve(n);
-        let mut any_zero = false;
-        for i in 0..n {
-            let (to, at, len) = get(i);
-            if len == 0 {
-                any_zero = true;
+        // Heap updates commonly share one destination. Sort offsets and original
+        // indices together in one word. The general overlap pass below still
+        // sees every interval and uses the original indices for write order.
+        if destination_order && (1024..=32_768).contains(&n) {
+            let dest = get(0).0;
+            scratch.clear();
+            for i in 0..n {
+                let (to, at, len) = get(i);
+                if to != dest || (at >> 48) != 0 || len == 0 || at.saturating_add(len) == u64::MAX {
+                    break;
+                }
+                scratch.push((at << 16) | i as u64);
             }
-            items.push((to, at, at.saturating_add(len), i as u32));
+            if scratch.len() == n {
+                scratch.sort_unstable();
+                if scratch.windows(2).all(|pair| {
+                    let i = (pair[0] & 0xffff) as usize;
+                    (pair[0] >> 16) + get(i).2 <= pair[1] >> 16
+                }) {
+                    return (vec![scratch.iter().map(|k| (k & 0xffff) as usize).collect()], true);
+                }
+                // The key sort is also valid for overlapping or repeated writes.
+                items.extend(scratch.iter().map(|&key| {
+                    let i = (key & 0xffff) as usize;
+                    let at = key >> 16;
+                    (dest, at, at + get(i).2, i as u32)
+                }));
+            }
         }
-        // Sort by (buffer, start offset) so overlapping intervals on the same
-        // buffer are contiguous connected components.
-        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        let mut any_zero = false;
+        if items.is_empty() {
+            for i in 0..n {
+                let (to, at, len) = get(i);
+                if len == 0 {
+                    any_zero = true;
+                }
+                items.push((to, at, at.saturating_add(len), i as u32));
+            }
+            // Sort by (buffer, start offset) so overlapping intervals on the same
+            // buffer are contiguous connected components.
+            items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        }
 
         // Independent destinations have no execution order between their
         // writes. Use the planner's existing address order for recording
@@ -4807,7 +4847,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             crate::cardzones::init_reserve(&host.device);
-            crate::heaps::init_prewarm(&host.device, host.adapter_memory());
+            crate::heaps::init_prewarm(&host.device, crate::cardmem::reserve_capacity(host.adapter_memory()));
             heap_scatter::open(&host);
             Some(host)
         }
@@ -11406,7 +11446,7 @@ impl Host {
             let (general, pieces) = copy_classes_present(
                 early.pieces.iter().map(|copy| copy.class).chain((heap_len > 0).then_some(CopyClass::Heap)),
             );
-            let payload = early_payload(host, early, total, sub.allow_pending_early);
+            let payload = early_payload(host, early, total, sub);
             self.queue_copy_job(sub, payload, general, pieces);
             return;
         }
@@ -15677,7 +15717,7 @@ impl Host {
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                     lists (on NVIDIA check the shader heap: dagorhir.exe nv-profile)",
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -19665,7 +19705,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | Dagorhir {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -21698,7 +21738,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("Dagorhir"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

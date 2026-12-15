@@ -473,8 +473,12 @@ fn warmup() -> Warmup {
         } else {
             total_ram_gib().is_some_and(|gib| gib >= 60)
         };
+        // The default NVIDIA heap cannot prebind the full catalog. Once draw
+        // history exists, compile the catalog but retain only the compact set.
+        let prefer_compact = automatic && enough_ram && super::SMALL_SHADER_HEAP.get() == Some(&true)
+            && keep_drawn_pipelines_enabled() && drawn_known_count() != 0;
         warmup_mode(std::env::var("LARP_PRECOMPILE_PIPELINES").ok().as_deref(), automatic,
-            enough_ram, SystemCommit::sample().map_or(0, |c| c.headroom()))
+            enough_ram && !prefer_compact, SystemCommit::sample().map_or(0, |c| c.headroom()))
     })
 }
 
@@ -558,6 +562,9 @@ fn refresh_drawn_commit_guard() {
     if let Some(commit) = SystemCommit::sample()
         && drawn_commit_headroom_low(commit.headroom())
     {
+        // The Compact fallback can select the same effect even when drawn
+        // and mask retention is paused. This sample is below both floors.
+        RETENTION_LIMITED.store(true, Ordering::Relaxed);
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1207,6 +1214,77 @@ fn queue(p: &Arc<Pending>) {
             QUEUED
         };
         start(p, prio);
+        if precompile() && p.graphics.is_some()
+            && (!AFTER_BARRIER.load(Ordering::Acquire) || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+        {
+            warm_depth_variants(p);
+        }
+    }
+}
+
+fn skinned_single_target(mesh: &[u8], pixel: &[u8]) -> bool {
+    use crate::cullfirst::{bare, program_name};
+    program_name(pixel).map(bare) == Some("PS_TexturedDeferredNoDeformation")
+        && program_name(mesh).map(bare) == Some("MS_VS_TransformSkinD_NoDeform")
+}
+
+fn dual_source_state(p: &Pending) -> bool {
+    key_of(std::iter::empty(), p.graphics.as_deref()) == "49b8d4ee4864e324aadc6c4a38524caa"
+}
+
+fn pedestrian_alpha(mesh: &[u8], pixel: &[u8]) -> bool {
+    use crate::cullfirst::{bare, program_name};
+    program_name(pixel).map(bare) == Some("PS_PedTextured_Eight_Alpha")
+        && matches!(program_name(mesh).map(bare),
+            Some("MS_VS_PedTransformAlpha" | "MSNC_VS_PedTransformSkinAlpha"))
+}
+
+// The title can supply a recipe after the startup inventory on a new
+// installation. Apply the same selection to live and recorded creations.
+fn warm_depth_variants(p: &Arc<Pending>) {
+    let [mesh, pixel] = p.shaders.as_slice() else {
+        if matches!(p.shaders.as_slice(), [mesh] if mesh.stage == "mesh" && mesh.hash == "14b229d6926f3e6b") {
+            queue_effect_quad(p);
+        }
+        return;
+    };
+    if mesh.stage != "mesh" || pixel.stage != "pixel" {
+        return;
+    }
+    if depth_quad(&mesh.hash, &pixel.hash) {
+        queue_effect_quad(p);
+    }
+    // Skinned objects can first use the one-target pass during a collision.
+    if skinned_single_target(&mesh.container, &pixel.container)
+        && let Some(mut target) = p.graphics.as_deref().and_then(GraphicsState::copy_mesh)
+        && target.single_target_mesh()
+    {
+        let variant = shared(Pending::new(p.shaders.clone(), Some(target)));
+        if !variant.warmed.load(Ordering::Relaxed) {
+            start(&variant, QUEUED);
+        }
+    }
+    // Translucent impacts switch to two source colors and a partial
+    // sample mask. Require the exact original one-target state.
+    // Pedestrian alpha can arrive already converted. Both paths share
+    // the same driver object when their complete recipes agree.
+    let alpha = pedestrian_alpha(&mesh.container, &pixel.container);
+    if alpha && dual_source_state(p) {
+        queue_effect_quad(p);
+        return;
+    }
+    if (alpha || (mesh.hash == "622ec08a0718d097" && pixel.hash == "a79ad9bd6edb6749")
+        || (crate::cullfirst::program_name(&pixel.container).map(crate::cullfirst::bare) == Some("PS_Textured_Eight")
+            && matches!(crate::cullfirst::program_name(&mesh.container).map(crate::cullfirst::bare),
+                Some("MSNC_VS_TransformSkin" | "MS_VS_Transform"))))
+        && key_of(std::iter::empty(), p.graphics.as_deref()) == "fe9491d6162b80d8abafaa09702551d3"
+        && let Some(target) = p.graphics.as_deref().and_then(GraphicsState::dual_source_mesh)
+    {
+        let dual = shared(Pending::new(p.shaders.clone(), Some(target)));
+        if !dual.warmed.load(Ordering::Relaxed) {
+            start(&dual, QUEUED);
+        }
+        queue_effect_quad(&dual);
     }
 }
 
@@ -1230,11 +1308,14 @@ fn effect_quad_programs(stage: &str, first: &[u8], pixel: &[u8]) -> bool {
         ),
         ("mesh", Some("PS_DeferredPedTexturedNC_Packed")) =>
             program_name(first).map(bare) == Some("MSNC_VS_PedTransformSkinD_Packed"),
-        ("mesh", Some("PS_DeferredPedTexturedNC")) =>
+        ("mesh", Some("PS_DeferredPedTexturedNC" | "PS_DeferredPedTextured_AlphaClipNC_Tint")) =>
             program_name(first).map(bare) == Some("MSNC_VS_PedTransformSkinD"),
-        ("mesh", Some("PS_DeferredTextured")) => {
-            matches!(program_name(first).map(bare), Some("MSNC_VS_TransformSkinD" | "MS_VS_TransformD"))
-        }
+        // Rigid and skinned deferred geometry can switch to a partial mask
+        // on first use. Both material layouts use these transform families.
+        ("mesh", Some("PS_DeferredTextured" | "PS_TexturedDeferred")) => matches!(
+            program_name(first).map(bare),
+            Some("MS_VS_TransformD" | "MS_VS_TransformSkinD" | "MSNC_VS_TransformSkinD" | "MSR_VS_TransformSkinD")
+        ),
         ("mesh", Some("PS_PropFoliageDeferredLod_AlphaClip_Fire")) => {
             program_name(first).map(bare) == Some("MS_VS_PropFoliageDeferredLodFire")
         }
@@ -1253,6 +1334,45 @@ fn debris_quad(stage: &str, first: &str, pixel: &str) -> bool {
         | ("a26422c01dcf5612", "5436c45060d74ebe" | "6a3a8d3fe52b4eab")
         | ("244ca58c13650317", "97175c2c1a214a2f" | "73644c6a0b7b5b35")
         | ("41b1fbed3ee9b8ff", "c51614f3ef3daea4")
+        | ("267bb75425bfb823", "f9c5c8e6d5fbf6a5")
+    )
+}
+
+// Masked depth variants are separate driver pipelines. Match both shader
+// stages because unrelated materials share program names and blend states.
+// Only the exact graphics recipe supplies state and determines the cache key.
+fn depth_quad(first: &str, pixel: &str) -> bool {
+    matches!((first, pixel),
+        ("016f74d66ac8fed1", "f6e0e56b68d8677b") | ("03b0d20dfa7c9a06", "59cd2e3520849d68") |
+        ("0668aa6c4c80eaff", "dee54e23982896d4") | ("0750cb2d975c7563", "092d24a69e739fd8") |
+        ("08455ef9437297af", "b84cabb9284b5ecc") | ("093c64546c55554e", "1b76b94a7050f184") |
+        ("093c64546c55554e", "818a9a0ec6a53abb") | ("12912f0f89809686", "3bb5ca5c841aa2b4") |
+        ("1fa95eef5c15717d", "d4a26c61d22bc186") | ("28416f24b28f7fd7", "9bbec8ce692d7468") |
+        ("2b9909d17b2f919a", "9bfdd8284a138165") | ("33298f350b29352f", "71d596358df3cbe5") |
+        ("33298f350b29352f", "fc36a64308d83563") | ("3595cb5d04957f19", "ee8a444586dfe30d") |
+        ("36b48ccef58cf9e3", "bf082e2c80f5bdaa") | ("374cff5e94fee812", "a4a7ac3eaddd1db2") |
+        ("3c067b199b10fea2", "0beff688f04f34d2") | ("3eb90cfaefac7bf0", "3dc92688d60c8ebd") |
+        ("4447be69134e2c8f", "0b528512ac07a87f") | ("51ff151f75cd5759", "7fe75645c406cac6") |
+        ("56a84ca73fca9a9c", "02ff12078399abd9") | ("5a628084114db2b9", "76109306a6aee75d") |
+        ("5a628084114db2b9", "807ead6482c5a13b") | ("5bd95fdec765c0d6", "398971d1222d8f95") |
+        ("622ec08a0718d097", "91ef4a05325c16a0") | ("622ec08a0718d097", "a79ad9bd6edb6749") |
+        ("690b1a0a50bfcbe1", "d642969b6ff7579e") | ("69d2649001d02e9f", "99d8de14bdb12a3a") |
+        ("70c4f59493d78540", "3212e1d185104746") | ("70c4f59493d78540", "9616b2b43090f859") |
+        ("74a70fe506cab1ae", "074ae71988a3e096") | ("86b7d1912899c047", "392d4cfc07e9e8ee") |
+        ("89771a8c9b01b095", "0fbc5c91bdab02d2") | ("89a622617919c92a", "6539386abadf88c7") |
+        ("91976f0707015815", "bf50707c694a526d") | ("958c32b0c087f618", "df3b213194206d75") |
+        ("95a280f62e6feedf", "7c2d9eb8721c4c92") | ("9c61a3cd80c3ded9", "6b573eb47aad21f4") |
+        ("9e7c5b4368f6aabb", "528d25fab3ae4069") | ("b864f6951c786447", "e6194b7e8d9c145c") |
+        ("b9ed861b05394e93", "f7e1d1eb6ccd3923") | ("becfcc211fd69bf5", "126b708a47bba959") |
+        ("becfcc211fd69bf5", "c94e46c508a7e931") | ("c7d6de70cb73254d", "81c833a00c0e3b5e") |
+        ("c881e543ae1cb529", "e68b2e2f2fdebf24") | ("ca2eb17ebc82d5bf", "bd9e39afbd1b3d07") |
+        ("d04087a4bd8de86b", "d5ac07c00db5790d") | ("d2bbe106855bffb0", "12b5b5f4f31edfe6") |
+        ("d2bbe106855bffb0", "5588031a7d0dce3d") | ("d3fb50fc24fdeb49", "b099ad8894e64368") |
+        ("d84e50dad3dc0a3e", "a402e650d0acbc92") | ("db4835a364449a45", "c10e7d95d8266d2a") |
+        ("e7f6ba5d1754ea8c", "866be63c0ef8c81b") | ("ea2eadde55090b27", "86a98443a0ccf6cc") |
+        ("eeb97066e5b76ccd", "5392b01466c6d1cf") | ("ef5409053e14aa82", "06d8cea6aafd5613") |
+        ("ef5409053e14aa82", "94d281151ca58b4f") | ("f841ad74ec6e7367", "6695d7f5e3f6d351") |
+        ("f8d2d6aff0909e7e", "e13c46695a4a95e2")
     )
 }
 
@@ -1260,7 +1380,11 @@ fn startup_graphics(p: &Pending) -> bool {
     static BASES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     BASES.get_or_init(super::created::quads).contains(&p.key)
         || matches!(p.shaders.as_slice(), [first, pixel] if pixel.stage == "pixel" && (
-            debris_quad(first.stage, &first.hash, &pixel.hash)
+            (first.stage == "mesh" && matches!((first.hash.as_str(), pixel.hash.as_str()),
+                ("68a1a9e21540f109", "561053deb93d79bb") | ("81fae919505cf70a", "07f1c16df26bed93")))
+            || (first.stage == "mesh" && skinned_single_target(&first.container, &pixel.container))
+            || (first.stage == "mesh" && pedestrian_alpha(&first.container, &pixel.container) && dual_source_state(p))
+            || debris_quad(first.stage, &first.hash, &pixel.hash)
             || effect_quad_programs(first.stage, &first.container, &pixel.container)
             || matches!(crate::cullfirst::program_name(&first.container).map(crate::cullfirst::bare),
                 Some("MSNC_VS_PedTransformSkinD" | "MSNC_VS_PedTransformSkinD_Packed"))
@@ -1375,23 +1499,6 @@ fn listed() {
                 queue(&p);
                 queued += 1;
                 cached_compute += u64::from(p.computes() && priority == Some(QUEUED));
-            }
-            // Translucent impacts can switch to two source colors and
-            // a partial sample mask on the same draw. Match the original
-            // one-target state exactly, including the target format.
-            if precompile()
-                && let [mesh, pixel] = p.shaders.as_slice()
-                && mesh.stage == "mesh" && pixel.stage == "pixel"
-                && crate::cullfirst::program_name(&pixel.container).map(crate::cullfirst::bare) == Some("PS_Textured_Eight")
-                && matches!(crate::cullfirst::program_name(&mesh.container).map(crate::cullfirst::bare),
-                    Some("MSNC_VS_TransformSkin" | "MS_VS_Transform"))
-                && key_of(std::iter::empty(), p.graphics.as_deref()) == "fe9491d6162b80d8abafaa09702551d3"
-                && let Some(mut target) = listed.graphics()
-            {
-                target.dual_source_blend();
-                let dual = shared(Pending::new(p.shaders.clone(), Some(target)));
-                queue(&dual);
-                queue_effect_quad(&dual);
             }
             // The single-target pass can first appear during a collision.
             // Predict from effects, prior draws and both skinned pedestrian variants,
@@ -2188,6 +2295,10 @@ impl Queue {
             self.hot_compute_queued.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if p.base.is_some() && !AFTER_BARRIER.load(Ordering::Relaxed) && precompile() {
+            // Prepare masks before speculative graphics work consumes the
+            // retention budget. Live requests and compute still go first.
+            self.queued.push_front(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2712,11 +2823,21 @@ mod tests {
 
     #[test]
     fn effect_quad_names_require_both_programs_and_correct_stages() {
+        let alpha = b"PS_PedTextured_Eight_Alpha_abcdef01_Wrapped";
+        assert!(pedestrian_alpha(b"MS_VS_PedTransformAlpha_1234abcd_Wrapped", alpha));
+        assert!(pedestrian_alpha(b"MSNC_VS_PedTransformSkinAlpha_1234abcd_Wrapped", alpha));
+        assert!(!pedestrian_alpha(b"MS_VS_Transform_1234abcd_Wrapped", alpha));
+        assert!(!pedestrian_alpha(b"MS_VS_PedTransformAlpha_1234abcd_Wrapped", b"PS_PedAlphaPrepass"));
         let vs = b"v:VS_TransformSkin_VfxVBuffer_deadBEEF_Wrapped";
         let ps = b"PS_VfxVBuffer_abcdef01_Wrapped";
         let ms = b"g:MS_VS_PropFoliageDeferredFire_1234abcd_Wrapped";
         let fire = b"PS_PropFoliageDeferred_AlphaClip_FireNC_87654321_Wrapped";
         assert!(debris_quad("mesh", "6b21ace6e559fae0", "c25e7a8a60f37d2c"));
+        assert!(depth_quad("622ec08a0718d097", "a79ad9bd6edb6749"));
+        assert!(!depth_quad("622ec08a0718d097", "f9c5c8e6d5fbf6a5"));
+        assert!(debris_quad("mesh", "267bb75425bfb823", "f9c5c8e6d5fbf6a5"));
+        assert!(!debris_quad("vertex", "267bb75425bfb823", "f9c5c8e6d5fbf6a5"));
+        assert!(!debris_quad("mesh", "267bb75425bfb823", "c51614f3ef3daea4"));
         assert!(!debris_quad("mesh", "6b21ace6e559fae0", "other"));
         assert!(effect_quad_programs("vertex", vs, ps));
         let clip = b"PS_VfxVBuffer_AlphaClip_0e67afa3_Wrapped";
@@ -2728,6 +2849,23 @@ mod tests {
         let ped = b"PS_DeferredPedTexturedNC_Packed_Wrapped";
         assert!(effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Packed_Wrapped", ped));
         assert!(!effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Wrapped", ped));
+        let tint = b"PS_DeferredPedTextured_AlphaClipNC_Tint_Wrapped";
+        assert!(effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Wrapped", tint));
+        assert!(!effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Packed_Wrapped", tint));
+        assert!(!effect_quad_programs("vertex", b"MSNC_VS_PedTransformSkinD_Wrapped", tint));
+        let material = b"PS_TexturedDeferred_Wrapped";
+        for mesh in ["MS_VS_TransformD", "MS_VS_TransformSkinD", "MSNC_VS_TransformSkinD", "MSR_VS_TransformSkinD"] {
+            let name = format!("{mesh}_Wrapped");
+            assert!(effect_quad_programs("mesh", name.as_bytes(), material));
+            assert!(effect_quad_programs("mesh", name.as_bytes(), b"PS_DeferredTextured_Wrapped"));
+            assert!(!effect_quad_programs("vertex", name.as_bytes(), material));
+        }
+        assert!(!effect_quad_programs("mesh", b"MS_VS_MirrorReflectionTransformD_Wrapped", material));
+        let skin = b"MS_VS_TransformSkinD_NoDeform_Wrapped";
+        let material = b"PS_TexturedDeferredNoDeformation_Wrapped";
+        assert!(skinned_single_target(skin, material));
+        assert!(!skinned_single_target(skin, tint));
+        assert!(!skinned_single_target(vs, material));
         assert!(!effect_quad_programs("mesh", vs, ps));
         assert!(!effect_quad_programs("vertex", vs, fire));
         assert!(effect_quad_programs("vertex", b"VS_Transform_VfxVBuffer_Wrapped", ps));

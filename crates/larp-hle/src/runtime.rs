@@ -89,9 +89,9 @@ pub struct Title {
     /// The store's product id (empty if the manifest has none).
     pub store_id: String,
     /// Persistent local storage: our folder for it and the title's quota.
-    /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    pub saves: PathBuf,
 }
 
 impl Title {
@@ -111,18 +111,12 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
+            saves: PathBuf::new(),
             storage_bytes: storage_mb.unwrap_or(0) << 20,
         }
     }
 
-    /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
-    pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
-    }
-
-    /// The layer's settings file for the title (`crate::settings`): beside
-    /// the saves.
+    /// The settings file stays beside persistent storage.
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }

@@ -1,7 +1,5 @@
-//! XGameSave: the user's game saves, kept on the host under the title's
-//! data directory, next to persistent local storage (`runtime::Title::
-//! saves`), never in the cache. A provider is a folder per user and
-//! service configuration, a container a folder in it.
+//! XGameSave keeps one provider folder per user and service configuration,
+//! with one folder per container.
 //!
 //! An update is all or nothing, as documented: each one writes a complete
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
@@ -1026,7 +1024,7 @@ extern "system" fn initialize_async(
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
+    let saves = runtime::title().saves;
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {

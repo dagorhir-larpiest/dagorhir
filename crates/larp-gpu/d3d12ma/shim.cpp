@@ -92,7 +92,7 @@ static bool alloc_stall_v2_opt_enabled() {
 // on cold 64 MiB CreateHeap calls. Setting LARP_D3D12MA_MIN_BLOCKS=0 disables pre-warming, and
 // CreatePool falls back to lower MinBlockCount (and ultimately 0) if pre-allocation fails on
 // low-memory systems.
-static void min_blocks_for_adapter(IDXGIAdapter* adapter, UINT out[3]) {
+static void min_blocks_for_adapter(UINT64 vram, UINT out[3]) {
     out[0] = 0;
     out[1] = 0;
     out[2] = 0;
@@ -101,11 +101,7 @@ static void min_blocks_for_adapter(IDXGIAdapter* adapter, UINT out[3]) {
     if (env_len > 0 && env_len < sizeof(env) && env[0] == '0' && env[1] == '\0') {
         return;
     }
-    if (!adapter) return;
-    DXGI_ADAPTER_DESC desc = {};
-    if (FAILED(adapter->GetDesc(&desc))) return;
     static constexpr UINT64 GIB = 1024ULL * 1024ULL * 1024ULL;
-    const UINT64 vram = static_cast<UINT64>(desc.DedicatedVideoMemory);
     if (vram >= 24ULL * GIB) {
         if (alloc_stall_v2_opt_enabled()) {
             // >= 24 GiB (e.g. RTX 5090 32 GB): 3.5 GiB (56 x 64 MiB) pre-warmed at init
@@ -134,7 +130,7 @@ static void min_blocks_for_adapter(IDXGIAdapter* adapter, UINT out[3]) {
 
 // The allocator and its pools of heaps of `block` bytes.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
-                                       BOOL defer_budget, BOOL unlocked_growth, Heaps** heaps) {
+                                       UINT64 capacity, BOOL defer_budget, BOOL unlocked_growth, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -146,7 +142,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     UINT min_blocks[3] = { 0, 0, 0 };
     if (SUCCEEDED(hr)) {
-        min_blocks_for_adapter(adapter, min_blocks);
+        min_blocks_for_adapter(capacity, min_blocks);
     }
     char fast_search[2] = {};
     D3D12MA::g_LarpTlsfNarrowSearch.store(
