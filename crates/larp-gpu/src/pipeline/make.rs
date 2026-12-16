@@ -1239,9 +1239,20 @@ fn pedestrian_alpha(mesh: &[u8], pixel: &[u8]) -> bool {
             Some("MS_VS_PedTransformAlpha" | "MSNC_VS_PedTransformSkinAlpha"))
 }
 
+// Some masks only become known at a draw. These hints select real
+// base recipes by their full key. They never mark a pipeline drawn.
+// Each list stores sorted, full 128-bit keys as 16 raw bytes each.
+fn listed_hint(keys: &[u8], key: &str) -> bool {
+    u128::from_str_radix(key, 16)
+        .is_ok_and(|id| keys.as_chunks().0.binary_search(&id.to_be_bytes()).is_ok())
+}
+
 // The title can supply a recipe after the startup inventory on a new
 // installation. Apply the same selection to live and recorded creations.
 fn warm_depth_variants(p: &Arc<Pending>) {
+    if p.base.is_none() && listed_hint(include_bytes!("quad-bases.bin"), p.key()) {
+        queue_effect_quad(p);
+    }
     let [mesh, pixel] = p.shaders.as_slice() else {
         if matches!(p.shaders.as_slice(), [mesh] if mesh.stage == "mesh" && mesh.hash == "14b229d6926f3e6b") {
             queue_effect_quad(p);
@@ -1316,6 +1327,10 @@ fn effect_quad_programs(stage: &str, first: &[u8], pixel: &[u8]) -> bool {
             program_name(first).map(bare),
             Some("MS_VS_TransformD" | "MS_VS_TransformSkinD" | "MSNC_VS_TransformSkinD" | "MSR_VS_TransformSkinD")
         ),
+        ("mesh", Some("PS_PropFoliageDeferredTo_GBuffer")) => matches!(
+            program_name(first).map(bare),
+            Some("MS_VS_PropFoliageDeferred" | "MSNC_VS_PropFoliageSkinDeferred")
+        ),
         ("mesh", Some("PS_PropFoliageDeferredLod_AlphaClip_Fire")) => {
             program_name(first).map(bare) == Some("MS_VS_PropFoliageDeferredLodFire")
         }
@@ -1379,6 +1394,9 @@ fn depth_quad(first: &str, pixel: &str) -> bool {
 fn startup_graphics(p: &Pending) -> bool {
     static BASES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     BASES.get_or_init(super::created::quads).contains(&p.key)
+        // New installations lack draw history. Keep common graphics
+        // within Compact's existing limit without seeding the draw journal.
+        || listed_hint(include_bytes!("common-graphics.bin"), p.key())
         || matches!(p.shaders.as_slice(), [first, pixel] if pixel.stage == "pixel" && (
             (first.stage == "mesh" && matches!((first.hash.as_str(), pixel.hash.as_str()),
                 ("68a1a9e21540f109", "561053deb93d79bb") | ("81fae919505cf70a", "07f1c16df26bed93")))
