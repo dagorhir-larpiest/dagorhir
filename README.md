@@ -23,9 +23,7 @@ Ryzen 7 9800X3D + RTX 5090 at 400 W · 60 FPS cap
 | Downtown explosions | VODKA v0.7.3 | 28.89 | 15.78 | 13.65 |
 | Downtown explosions | larp-more-better v0.6.0 | 30.36 | 15.41 | 13.33 |
 
-The 36-second explosion test drops 32 vehicles, including eight planes, while firing and turning the camera. Dagorhir’s explosion results average two runs. Both larp-more-better results use warmed runs. Firing paused for about 4.6 seconds in its explosion test.
-
-The archived VODKA explosion run used the same action inputs with a 170-second warmup versus 194 seconds for the other builds. Vehicle collisions and camera movement can vary between runs.
+The 36-second explosion test drops 32 vehicles, including eight planes, while firing and turning the camera. Dagorhir’s explosion results average two runs.
 
 ## Which Build to Pick
 
